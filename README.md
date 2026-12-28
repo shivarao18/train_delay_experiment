@@ -33,3 +33,54 @@ Every script prints its metrics (MAE, coverage, interval width) to the console a
 *   **Module 2: Prediction Uncertainty.** Two contrasting conformal methods via MAPIE: split conformal prediction (near-constant width, marginal coverage guarantee) and conformalized quantile regression (adaptive width). Coverage, width, and a reliability diagram (nominal vs empirical coverage).
 *   **Module 3: Temporal Drift & Conditional Reliability.** Chronological evaluation (calibrate on late-2024 data, test on 2025) sliced by prediction horizon, delay regime, congestion, and test month.
 *   **Module 4: Engineering Decision-Making.** Real test instances where predictions are accurate but uncertain, narrow but miscalibrated, or degrade with horizon and disruption - the raw material for decision-making exercises.
+
+## Group calibration and statistical validation
+
+The updated Module 2 fixes duplicate quantile fitting and saves the fitted
+models for both levels. Rebuild the prepared splits once, even if you already
+downloaded RIDE. Service date is metadata only. The preparation step checks
+RIDE's adjusted current delay against the evaluation table.
+
+From the repository root in the activated WSL virtual environment, run:
+
+```bash
+PYTHONPATH=src python -m unittest discover -s tests -v
+python src/prepare_data.py
+python src/module1_accuracy.py
+python src/module2_uncertainty.py
+python src/validate_intervals.py
+python src/validate_intervals.py --block week
+```
+
+For seed sensitivity, replace the Module 1, Module 2 and daily validation
+commands with `python src/run_validation.py`. It reruns those three steps for
+model seeds 42, 43 and 44 on the same prepared rows. Seed 42 refreshes the
+default outputs. Other seeds use seed-specific subdirectories. Compare
+`reports/seed_sensitivity.csv` descriptively. These fits share a test set.
+
+### Interpretation
+
+- Compare split conformal, raw quantiles, pooled MAPIE CQR and delay-group
+  CQR at 90% (primary) and 80%. Group CQR uses the same fitted quantiles,
+  adding a separate correction for current delay ≤60 s, (60,300] s or >300 s.
+  For n calibration events in a band, use the ceil((n+1) × nominal coverage)
+  ordered score max(lower − y, y − upper). Below 200 events use pooled CQR.
+  See `data/predictions/group_calibration.csv` for counts and corrections.
+  Raw crossed quantiles are reordered for raw scoring and counted in the audit.
+  Invalid calibrated intervals stop the run.
+- `reports/validation_day.csv` and `validation_week.csv` contain event-weighted
+  estimates and paired differences (method minus pooled CQR) with percentile
+  intervals from 2,000 resamples of whole service days or Monday–Sunday weeks
+  within each slice. Single-block intervals are unavailable. The three point
+  metrics are shared across methods and listed once under CQR. Their MAE
+  difference is XGBoost minus persistence.
+- Coverage, shortfall and lower/upper miss rates are proportions. Interval
+  score in seconds equals width plus 2 / (1 − nominal coverage) times distance
+  outside the interval. Lower scores are better. Planned horizons below zero
+  are overdue. High congestion exceeds the calibration 75th percentile of
+  nearby train counts. The joint slice combines this with delay >300 s and
+  differs from Module 4's link-delay definition.
+- Results describe held-out performance conditional on fitted models.
+  Overlapping forecasts and temporal change may violate exchangeability.
+  Group calibration does not ensure future subgroup coverage under drift.
+  Treat new comparisons on the previously explored 2025 period as exploratory.

@@ -4,6 +4,7 @@ All downstream module scripts import from here so that units, bins, and
 metric definitions stay consistent across the pipeline.
 """
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -13,9 +14,11 @@ import yaml
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RAW_DIR = PROJECT_ROOT / "data" / "raw"
 PREPARED_DIR = PROJECT_ROOT / "data" / "prepared"
-MODELS_DIR = PROJECT_ROOT / "data" / "models"
-PREDICTIONS_DIR = PROJECT_ROOT / "data" / "predictions"
-REPORTS_DIR = PROJECT_ROOT / "reports"
+RANDOM_SEED = int(os.environ.get("RIDE_MODEL_SEED", "42"))
+RUN_DIR = Path() if RANDOM_SEED == 42 else Path(f"seed_{RANDOM_SEED}")
+MODELS_DIR = PROJECT_ROOT / "data" / "models" / RUN_DIR
+PREDICTIONS_DIR = PROJECT_ROOT / "data" / "predictions" / RUN_DIR
+REPORTS_DIR = PROJECT_ROOT / "reports" / RUN_DIR
 FIGURES_DIR = REPORTS_DIR / "figures"
 
 TABULAR_DIR = RAW_DIR / "tabular"
@@ -34,6 +37,7 @@ DELTA_BIN_LABELS = ["<-2min", "-2..-0.5min", "-0.5..0.5min", "0.5..2min", "2..5m
 
 # Columns of the prepared parquets that must never be fed to a model.
 NON_FEATURE_COLS = [
+    "service_date",
     "snapshot_ts",
     "train_id",
     "month",
@@ -43,7 +47,6 @@ NON_FEATURE_COLS = [
     "obs_horizon_min",
 ]
 
-RANDOM_SEED = 42
 
 
 def feature_columns(df: "pd.DataFrame") -> list:
