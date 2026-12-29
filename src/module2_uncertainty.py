@@ -1,10 +1,9 @@
 """Module 2 - Prediction uncertainty.
 
-Builds prediction intervals around the Module 1 XGBoost model using two
-deliberately contrasting conformal methods from MAPIE:
+Builds prediction intervals around the Module 1 XGBoost model using two MAPIE methods, raw quantiles and group-conditional CQR:
 
   1. Split conformal prediction (SplitConformalRegressor): wraps the point
-     model with near-constant-width intervals that guarantee marginal coverage.
+     model with near-constant-width intervals for marginal coverage under exchangeability.
   2. Conformalized quantile regression (ConformalizedQuantileRegressor): wraps
      XGBoost quantile models, producing adaptive-width intervals.
 
@@ -24,6 +23,9 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
+
+from conformal_groups import grouped_cqr
 from mapie.regression import ConformalizedQuantileRegressor, SplitConformalRegressor
 from xgboost import XGBRegressor
 
@@ -69,6 +71,11 @@ def main() -> None:
     train = load_split("train")
     cal = load_split("calibration")
     test = load_split("test")
+    if any("service_date" not in frame for frame in (train, cal, test)):
+        raise ValueError("Rebuild all splits with src/prepare_data.py before Module 2")
+    if not (train.snapshot_ts.max() < cal.snapshot_ts.min()
+            and cal.snapshot_ts.max() < test.snapshot_ts.min()):
+        raise ValueError("Overlapping snapshot periods")
     feats = feature_columns(train)
 
     # float64 targets: MAPIE's conformity-score consistency check fails on
@@ -79,7 +86,7 @@ def main() -> None:
     point_model = XGBRegressor()
     point_model.load_model(MODELS_DIR / "xgb_point.json")
 
-    out = test[["snapshot_ts", "month", "train_id", "horizon_step", "obs_horizon_min",
+    out = test[["service_date", "planned_horizon_sec", "snapshot_ts", "month", "train_id", "horizon_step", "obs_horizon_min",
                 "last_known_delay_sec", "congestion_total_trains",
                 "congestion_mean_link_delay", "y_delta_sec", "y_abs_delay_sec"]].copy()
 
@@ -102,17 +109,13 @@ def main() -> None:
     # Method 2: conformalized quantile regression (adaptive widths)
     # ------------------------------------------------------------------
     X_train, y_train = train[feats], train["y_delta_sec"].to_numpy(dtype=np.float64)
-    median_model = None
+    # Freeze the congestion threshold before looking at test outcomes.
+    congestion_cut = cal["congestion_total_trains"].quantile(0.75)
+    out["high_congestion"] = out["congestion_total_trains"] > congestion_cut
+    audit = []
+    median_model = fit_quantile_model(X_train, y_train, 0.5)
+    median_model.save_model(MODELS_DIR / "xgb_cqr_median.json")
     for level in CONFIDENCE_LEVELS:
-
-        lo_model = fit_quantile_model(X_train, y_train, lo_q)
-        hi_model = fit_quantile_model(X_train, y_train, hi_q)
-        if median_model is None:
-            median_model = fit_quantile_model(X_train, y_train, 0.5)
-            median_model.save_model(MODELS_DIR / "xgb_cqr_median.json")
-        lo_model.save_model(MODELS_DIR / f"xgb_cqr_lo_{pct}.json")
-        hi_model.save_model(MODELS_DIR / f"xgb_cqr_hi_{pct}.json")
-
         pct = int(level * 100)
         lo_q, hi_q = (1 - level) / 2, (1 + level) / 2
         t0 = time.time()
@@ -120,8 +123,8 @@ def main() -> None:
               f"(quantiles {lo_q:.3f}/{hi_q:.3f}/0.5) ...")
         lo_model = fit_quantile_model(X_train, y_train, lo_q)
         hi_model = fit_quantile_model(X_train, y_train, hi_q)
-        if median_model is None:
-            median_model = fit_quantile_model(X_train, y_train, 0.5)
+        lo_model.save_model(MODELS_DIR / f"xgb_cqr_lo_{pct}.json")
+        hi_model.save_model(MODELS_DIR / f"xgb_cqr_hi_{pct}.json")
         print(f"  done in {time.time() - t0:.0f}s")
 
         cqr = ConformalizedQuantileRegressor(
@@ -136,6 +139,26 @@ def main() -> None:
         if "cqr_median" not in out:
             out["cqr_median"] = cqr_pred
 
+        raw_lo, raw_hi = lo_model.predict(X_test), hi_model.predict(X_test)
+        # Rearrange crossed raw bounds for the uncalibrated comparator only.
+        # Both calibrated methods use the original fitted quantile functions.
+        out[f"raw_lower_{pct}"] = np.minimum(raw_lo, raw_hi)
+        out[f"raw_upper_{pct}"] = np.maximum(raw_lo, raw_hi)
+        lower, upper, rows = grouped_cqr(
+            cal["last_known_delay_sec"], y_cal,
+            lo_model.predict(X_cal), hi_model.predict(X_cal),
+            test["last_known_delay_sec"], raw_lo, raw_hi,
+            out[f"cqr_lower_{pct}"], out[f"cqr_upper_{pct}"], pct,
+        )
+        out[f"group_lower_{pct}"] = lower
+        out[f"group_upper_{pct}"] = upper
+        for row in rows:
+            row["raw_test_crossings_total"] = int((raw_lo > raw_hi).sum())
+            row["congestion_cut"] = congestion_cut
+        audit.extend(rows)
+
+    pd.DataFrame(audit).to_csv(PREDICTIONS_DIR / "group_calibration.csv", index=False)
+
     # ------------------------------------------------------------------
     # Headline metrics
     # ------------------------------------------------------------------
@@ -144,10 +167,12 @@ def main() -> None:
     header = f"{'method':<18}{'nominal':>9}{'coverage':>10}{'mean width':>12}{'median width':>14}"
     print(header)
     print("-" * len(header))
-    for method in ("split", "cqr"):
+    for method in ("split", "raw", "cqr", "group"):
         for level in CONFIDENCE_LEVELS:
             pct = int(level * 100)
             lo, hi = out[f"{method}_lower_{pct}"], out[f"{method}_upper_{pct}"]
+            if not np.isfinite([lo, hi]).all() or (lo > hi).any():
+                raise ValueError(f"Invalid bounds for {method} at {pct}%")
             print(
                 f"{method:<18}{level:>9.2f}{coverage(y_test, lo, hi):>10.3f}"
                 f"{mean_width(lo, hi):>10.1f} s{median_width(lo, hi):>12.1f} s"

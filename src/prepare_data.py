@@ -11,7 +11,7 @@ Chronological strictness:
     snapshots (2025).
   - Within the training period, the calibration set for conformal prediction
     is taken from the LAST 10% of training snapshots in temporal order, so
-    calibration never sees data older than the training data it follows.
+    each outcome must also be observed strictly before the next period.
 
 Output (data/prepared/):
   train.parquet, calibration.parquet, test.parquet, column_manifest.csv
@@ -28,7 +28,6 @@ import pandas as pd
 from common import (
     CORE_DIR,
     PREPARED_DIR,
-    RANDOM_SEED,
     TABULAR_DIR,
     denormalize,
     ensure_dirs,
@@ -104,9 +103,17 @@ def expand_instances(
     shared = extract_shared_features(x, col_index, normalization)
     shared["snapshot_ts"] = md["snapshot_ts"].to_numpy()
     shared["train_id"] = md["train_id"].astype(str).to_numpy()
-    # Best available last-known delay proxy; overridden by the exact eval-table
-    # value for the test split below.
-    shared["last_known_delay_sec"] = shared["past_delay_sec_1"]
+    shared["service_date"] = md["service_date"].astype(str).to_numpy()
+    # RIDE floors the last delay at the elapsed time since the next
+    # scheduled event, if that event has still not happened.
+    next_offset = denormalize(x[:, col_index["future_planned_delta_1"]],
+                              "future_planned_delta_1", normalization)
+    shared["last_known_delay_sec"] = np.rint(
+        np.maximum(shared["past_delay_sec_1"], -next_offset)
+    )
+    if eval_df is not None:
+        np.testing.assert_allclose(shared["last_known_delay_sec"],
+                                   eval_df["last_known_delay"], atol=0.51, rtol=0)
 
     blocks = []
     for j in range(1, N_FUTURE + 1):
@@ -143,6 +150,26 @@ def expand_instances(
     return out
 
 
+def outcome_time(df: pd.DataFrame) -> pd.Series:
+    """Reconstruct RIDE's second-resolution observed event time."""
+    seconds = (df["planned_horizon_sec"].astype("float64")
+               + df["last_known_delay_sec"] + df["y_delta_sec"])
+    if df["snapshot_ts"].isna().any() or not np.isfinite(seconds).all():
+        raise ValueError("Cannot establish outcome availability")
+    return df["snapshot_ts"] + pd.to_timedelta(seconds.round(), unit="s")
+
+
+def purge_unavailable(df: pd.DataFrame, boundary: pd.Timestamp):
+    """Exclude individual labels at or after the cutoff, retaining earlier steps."""
+    observed = outcome_time(df)
+    keep = observed < boundary
+    if not keep.any():
+        raise ValueError("No outcomes available before split boundary")
+    audit = dict(boundary=boundary, before=len(df), removed=int((~keep).sum()),
+                 retained=int(keep.sum()), latest_retained=observed[keep].max())
+    return df.loc[keep].reset_index(drop=True), audit
+
+
 def write_manifest() -> None:
     rows = [
         ("operator_is_sncb_nmbs", "feature", "1 if the train is operated by SNCB/NMBS", "binary"),
@@ -163,6 +190,7 @@ def write_manifest() -> None:
         ("planned_horizon_sec", "feature", "Scheduled time between snapshot and the future event", "seconds"),
         ("future_is_arrival/departure/passage", "feature", "Type of the future scheduled event", "binary"),
         ("y_delta_sec", "target", "Change in delay at the future event relative to last known delay", "seconds"),
+        ("service_date", "metadata", "Journey service date", "date"),
         ("snapshot_ts", "metadata", "Timestamp of the prediction snapshot", "datetime"),
         ("month", "metadata", "Snapshot month (YYYY-MM), for drift analysis", "string"),
         ("train_id", "metadata", "Train identifier", "string"),
@@ -180,7 +208,7 @@ def main() -> None:
     parser.add_argument("--n-train", type=int, default=120_000, help="training instances to sample")
     parser.add_argument("--n-cal", type=int, default=30_000, help="calibration instances to sample")
     parser.add_argument("--n-test", type=int, default=200_000, help="test instances to sample")
-    parser.add_argument("--seed", type=int, default=RANDOM_SEED)
+    parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
     ensure_dirs()
@@ -209,6 +237,7 @@ def main() -> None:
     y_train_mm = np.load(TABULAR_DIR / "train" / "y.npy", mmap_mode="r")
     m_train_mm = np.load(TABULAR_DIR / "train" / "y_mask.npy", mmap_mode="r")
 
+    audits = []
     for name, idx in (("train", train_idx), ("calibration", cal_idx)):
         print(f"Building {name} split ({len(idx):,} instances) ...")
         df = expand_instances(
@@ -219,9 +248,14 @@ def main() -> None:
             col_index,
             normalization,
         )
+        boundary = pd.Timestamp(cutoff) if name == "train" else pd.Timestamp("2025-01-01")
+        df, audit = purge_unavailable(df, boundary)
+        audits.append(dict(split=name, **audit))
+        print(f"  {name} outcome audit: {audit}")
         df.to_parquet(PREPARED_DIR / f"{name}.parquet", index=False)
         print(f"  {len(df):,} (instance, horizon) rows -> {name}.parquet")
 
+    pd.DataFrame(audits).to_csv(PREPARED_DIR / "boundary_audit.csv", index=False)
     del md_train
 
     # ------------------------------------------------------------------
@@ -233,6 +267,9 @@ def main() -> None:
     assert len(md_test) == len(eval_df), "test arrays and eval table row counts differ"
     same_train = (md_test["train_id"].astype(str).to_numpy() == eval_df["train_id"].astype(str).to_numpy())
     assert same_train.all(), "test md.npy and test_eval_table.parquet are not row-aligned"
+
+    for key, ref in [("snapshot_ts", "ts"), ("service_date", "service_date")]:
+        np.testing.assert_array_equal(md_test[key].to_numpy(), eval_df[ref].to_numpy())
 
     test_idx = np.sort(rng.choice(len(md_test), size=min(args.n_test, len(md_test)), replace=False))
     x_test_mm = np.load(TABULAR_DIR / "test" / "x.npy", mmap_mode="r")
