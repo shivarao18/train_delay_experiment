@@ -11,7 +11,7 @@ Chronological strictness:
     snapshots (2025).
   - Within the training period, the calibration set for conformal prediction
     is taken from the LAST 10% of training snapshots in temporal order, so
-    calibration never sees data older than the training data it follows.
+    each outcome must also be observed strictly before the next period.
 
 Output (data/prepared/):
   train.parquet, calibration.parquet, test.parquet, column_manifest.csv
@@ -150,6 +150,26 @@ def expand_instances(
     return out
 
 
+def outcome_time(df: pd.DataFrame) -> pd.Series:
+    """Reconstruct RIDE's second-resolution observed event time."""
+    seconds = (df["planned_horizon_sec"].astype("float64")
+               + df["last_known_delay_sec"] + df["y_delta_sec"])
+    if df["snapshot_ts"].isna().any() or not np.isfinite(seconds).all():
+        raise ValueError("Cannot establish outcome availability")
+    return df["snapshot_ts"] + pd.to_timedelta(seconds.round(), unit="s")
+
+
+def purge_unavailable(df: pd.DataFrame, boundary: pd.Timestamp):
+    """Exclude individual labels at or after the cutoff, retaining earlier steps."""
+    observed = outcome_time(df)
+    keep = observed < boundary
+    if not keep.any():
+        raise ValueError("No outcomes available before split boundary")
+    audit = dict(boundary=boundary, before=len(df), removed=int((~keep).sum()),
+                 retained=int(keep.sum()), latest_retained=observed[keep].max())
+    return df.loc[keep].reset_index(drop=True), audit
+
+
 def write_manifest() -> None:
     rows = [
         ("operator_is_sncb_nmbs", "feature", "1 if the train is operated by SNCB/NMBS", "binary"),
@@ -217,6 +237,7 @@ def main() -> None:
     y_train_mm = np.load(TABULAR_DIR / "train" / "y.npy", mmap_mode="r")
     m_train_mm = np.load(TABULAR_DIR / "train" / "y_mask.npy", mmap_mode="r")
 
+    audits = []
     for name, idx in (("train", train_idx), ("calibration", cal_idx)):
         print(f"Building {name} split ({len(idx):,} instances) ...")
         df = expand_instances(
@@ -227,9 +248,14 @@ def main() -> None:
             col_index,
             normalization,
         )
+        boundary = pd.Timestamp(cutoff) if name == "train" else pd.Timestamp("2025-01-01")
+        df, audit = purge_unavailable(df, boundary)
+        audits.append(dict(split=name, **audit))
+        print(f"  {name} outcome audit: {audit}")
         df.to_parquet(PREPARED_DIR / f"{name}.parquet", index=False)
         print(f"  {len(df):,} (instance, horizon) rows -> {name}.parquet")
 
+    pd.DataFrame(audits).to_csv(PREPARED_DIR / "boundary_audit.csv", index=False)
     del md_train
 
     # ------------------------------------------------------------------
